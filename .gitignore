@@ -1,0 +1,16 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Chromium session (contains Facebook cookies)
+fb_session/
+
+# Logs
+faceaccept.log
+
+# Error screenshots
+error_*.png
+
+# macOS
+.DS_Store
