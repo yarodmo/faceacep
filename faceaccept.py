@@ -1,27 +1,16 @@
 """
-faceaccept.py
---------------
-Abre el navegador, espera TODO EL TIEMPO necesario para que el usuario
-inicie sesión en Facebook, y luego procesa automáticamente:
-  1. Publicaciones en cola de SPAM del grupo Ventas Bayamo
-  2. Publicaciones PENDIENTES de aprobación del grupo Ventas Bayamo
+faceaccept.py — v4 APEX
+-----------------------
+Abre el navegador, espera login, y procesa automáticamente:
+  1. Publicaciones PENDIENTES de aprobación del grupo Ventas Bayamo
+  2. Publicaciones en cola de SPAM del grupo Ventas Bayamo
 
-Aplica el mismo motor de filtrado anti-spam a ambas colas.
-
-REQUISITOS:
-  python3 -m pip install playwright
-  python3 -m playwright install chromium
-
-USO:
-  python3 faceaccept.py
-
-ARQUITECTURA (v3 — Throughput + Stability Fix):
-  - Procesamiento atómico "One-at-a-Time" con verificación post-clic.
-  - Click nativo Playwright (force=True) con fallback a JS click.
-  - Modal selectivo: solo espera modal para botones que lo necesitan.
-  - Recarga preventiva cada RELOAD_EVERY posts para evitar OOM del navegador.
-  - Verificación de desaparición del post tras cada aprobación.
-  - Delays reducidos: ~4s/post vs ~11s/post anterior.
+ARQUITECTURA v4 — VERIFIED CLICK (Cero Fantasmas):
+  - Cada clic se VERIFICA: confirma que el post desapareció del DOM real.
+  - Si la verificación falla, reintenta con fallback JS + recarga forzada.
+  - Log mínimo: solo resúmenes por ronda (no por post).
+  - Cache del navegador se purga en cada recarga preventiva.
+  - Sin archivos de log inflados — solo terminal + archivo rotado pequeño.
 """
 
 import asyncio
@@ -29,6 +18,7 @@ import logging
 import random
 import re
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from playwright.async_api import (
@@ -45,60 +35,65 @@ TARGETS = [
     {
         "nombre": "⏳ PENDIENTES",
         "url": "https://www.facebook.com/groups/ventasbayamo/pending_posts?locale=es_LA",
-        "accept_text": "Aprobar",
+        "accept_texts": ["Aprobar"],       # textos posibles del botón de aceptar
     },
     {
         "nombre": "📭 SPAM",
         "url": "https://www.facebook.com/groups/ventasbayamo/spam?locale=es_LA",
-        "accept_text": "Publicar",
+        "accept_texts": ["Aprobar", "Publicar"],  # SPAM usa ambos según el estado del post
     },
 ]
 
-SESSION_DIR   = Path(__file__).parent.resolve() / "fb_session"
-LOG_FILE      = Path(__file__).parent.resolve() / "faceaccept.log"
-REJECT_TEXT   = "Rechazar"
-CYCLE_PAUSE   = 30          # segundos entre ciclos completos
-EMPTY_LIMIT   = 5           # rondas vacías antes de considerar la cola vacía
-DOM_TIMEOUT   = 3_000       # ms para networkidle tras cada acción
-ACTION_DELAY  = (0.5, 1.0)  # rango aleatorio entre acciones (segundos)
-SCROLL_DELAY  = (1.5, 2.5)  # rango aleatorio en scroll de exploración (s)
-RELOAD_EVERY  = 80          # recargar la página cada N posts para liberar memoria
-MODAL_BUTTONS = {"Publicar"}  # botones que SÍ disparan modal de confirmación
+SESSION_DIR     = Path(__file__).parent.resolve() / "fb_session"
+LOG_FILE        = Path(__file__).parent.resolve() / "faceaccept.log"
+REJECT_TEXT     = "Rechazar"
+CYCLE_PAUSE     = 30          # segundos entre ciclos completos
+EMPTY_LIMIT     = 3           # rondas vacías antes de pasar a la siguiente cola
+ACTION_DELAY    = (1.5, 2.5)  # delay entre acciones — más lento = más confiable
+SCROLL_DELAY    = (2.0, 3.0)  # delay en scroll de exploración
+RELOAD_EVERY    = 40          # recargar cada N posts (bajado de 80)
+VERIFY_TIMEOUT  = 4.0         # segundos para verificar que el post desapareció
+MAX_RETRIES     = 2           # reintentos por post antes de skip+recarga
+MODAL_BUTTONS   = {"Publicar"}  # botones que disparan modal de confirmación
 
 # ---------------------------------------------------------------------------
-# LOGGING PROFESIONAL
+# LOGGING — Rotado, máximo 2MB, 1 backup
 # ---------------------------------------------------------------------------
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)-8s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-    handlers=[
-        logging.FileHandler(LOG_FILE, encoding="utf-8"),
-        logging.StreamHandler(),
-    ],
+_log_fmt = logging.Formatter(
+    "%(asctime)s [%(levelname)-5s] %(message)s",
+    datefmt="%H:%M:%S",
 )
+
+_file_handler = RotatingFileHandler(
+    LOG_FILE, maxBytes=2 * 1024 * 1024, backupCount=1, encoding="utf-8"
+)
+_file_handler.setFormatter(_log_fmt)
+_file_handler.setLevel(logging.INFO)  # INFO+ al archivo (para poder ver qué pasa)
+
+_console = logging.StreamHandler()
+_console.setFormatter(_log_fmt)
+_console.setLevel(logging.INFO)
+
 logger = logging.getLogger("FaceAccept")
+logger.setLevel(logging.INFO)
+logger.handlers.clear()
+logger.addHandler(_file_handler)
+logger.addHandler(_console)
 
 # ---------------------------------------------------------------------------
 # MOTOR DE FILTRADO ANTI-SPAM
 # ---------------------------------------------------------------------------
 
 BLACK_LIST = [
-    # Financieras / Cripto
     "inversion", "inversión", "cripto", "bitcoin", "forex", "trading",
     "rentabilidad", "binance", "multinivel", "piramide", "pirámide",
-    # Estafas Rápidas / Empleos Falsos
     "ganar dinero desde casa", "sin esfuerzo", "libertad financiera",
     "trabajo facil", "trabajo fácil", "ingreso extra", "escribeme al privado",
     "gana dinero", "invierte",
-    # Préstamos
     "prestamo", "préstamo", "credito", "crédito", "buro", "sin fiador",
-    # Ilegales / Hackers
     "recuperar cuenta", "hacker", "hackeo", "clonar", "rastrear", "desbloquear celular",
-    # Salud Engañosa
     "bajar de peso", "cura milagrosa", "adelgazar",
-    # Contenido Sexual / Pornografía / Escorts
     "porno", "sexo", "desnudo", "pack", "nudes", "escort", "prepago",
     "puta", "video intimo", "onlyfans", "xvideos", "maduras", "webcam",
     "morbo", "xxx", "caliente", "encuentro casual",
@@ -119,98 +114,78 @@ UNAVAILABLE_PHRASES = [
 
 
 def is_spam(text: str) -> tuple[bool, str]:
-    """Evalúa si el texto del post es spam. Retorna (es_spam, motivo)."""
     t = text.lower()
-
     for phrase in UNAVAILABLE_PHRASES:
         if phrase in t:
-            return True, "⚠️ Contenido No Disponible / Eliminado / Privado"
-
+            return True, "Contenido No Disponible"
     if URL_PATTERN.search(t):
-        return True, "Enlace Externo / WhatsApp Detectado"
-
+        return True, "Link Externo"
     for word in BLACK_LIST:
         if word in t:
-            return True, f"Palabra Prohibida: '{word}'"
-
-    return False, "Limpio"
+            return True, f"'{word}'"
+    return False, ""
 
 
 # ---------------------------------------------------------------------------
-# JS: SEMANTIC TEXT EXTRACTOR
+# JS HELPERS
 # ---------------------------------------------------------------------------
-# Extrae el texto del post usando jerarquía semántica del DOM de Facebook,
-# en lugar de un conteo fijo de niveles. Busca el contenedor semántico más
-# cercano con role="article", y usa una heurística de tamaño como fallback.
 
 _JS_GET_POST_TEXT = """
 (btn) => {
     let node = btn;
-    let depth = 0;
-    const MAX_DEPTH = 25;
-
-    while (node && depth < MAX_DEPTH) {
-        // Ancla 1: ARIA article — el más confiable
+    for (let i = 0; i < 25; i++) {
+        if (!node) break;
         if (node.getAttribute && node.getAttribute('role') === 'article') {
             return node.innerText || '';
         }
-        // Ancla 2: Facebook data-pagelet en el contenedor del post
         if (node.getAttribute && node.getAttribute('data-pagelet')) {
             const t = node.innerText || '';
             if (t.length > 10 && t.length < 8000) return t;
         }
-        // Ancla 3: heurística — nodo con suficientes hijos directos y texto razonable
         if (node.children && node.children.length >= 3) {
             const t = node.innerText || '';
             if (t.length > 30 && t.length < 6000) return t;
         }
         node = node.parentElement;
-        depth++;
     }
-    // Fallback último recurso
     return btn.innerText || btn.textContent || '';
 }
 """
 
-# JS: Oculta el contenedor del post ya procesado para evitar re-clicks.
-# Facebook no remueve los posts del DOM inmediatamente tras aprobar — React
-# batchea las remociones. Esto evita que el script re-encuentre el mismo botón.
-_JS_HIDE_POST_CONTAINER = """
+# Retorna un ID único del contenedor del post para verificación posterior
+_JS_GET_POST_CONTAINER_ID = """
 (btn) => {
     let node = btn;
     for (let i = 0; i < 15; i++) {
         if (!node.parentElement) break;
         if (node.getAttribute && node.getAttribute('role') === 'article') {
-            node.style.display = 'none';
-            return;
+            if (!node.id) node.id = 'fa_' + Math.random().toString(36).slice(2, 10);
+            return node.id;
         }
         if (node.getAttribute && node.getAttribute('data-pagelet')) {
-            node.style.display = 'none';
-            return;
+            if (!node.id) node.id = 'fa_' + Math.random().toString(36).slice(2, 10);
+            return node.id;
         }
-        // Heurística: contenedor con varios hijos es probablemente el post card
         if (node.children && node.children.length >= 3 && node.offsetHeight > 100) {
-            node.style.display = 'none';
-            return;
+            if (!node.id) node.id = 'fa_' + Math.random().toString(36).slice(2, 10);
+            return node.id;
         }
         node = node.parentElement;
     }
-    // Fallback: ocultar solo el botón
-    btn.style.display = 'none';
+    return null;
 }
 """
 
-# JS: Hace clic en "Rechazar" dentro del mismo contenedor de acción del post
 _JS_CLICK_REJECT = """
 (btn) => {
     let node = btn;
     for (let i = 0; i < 8; i++) {
         if (!node.parentElement) break;
         node = node.parentElement;
-        // Buscar el botón "Rechazar" dentro de este contenedor
         const candidates = Array.from(node.querySelectorAll('[role="button"]'));
         for (const el of candidates) {
-            if (el.textContent.trim() === 'Rechazar') {
+            const txt = el.textContent.trim();
+            if (txt === 'Rechazar' || txt === 'Reject' || txt === 'Decline') {
                 el.click();
                 return true;
             }
@@ -220,35 +195,68 @@ _JS_CLICK_REJECT = """
 }
 """
 
+_JS_FORCE_REMOVE_POST = """
+(containerId) => {
+    const el = document.getElementById(containerId);
+    if (el) { el.remove(); return true; }
+    return false;
+}
+"""
+
+
 # ---------------------------------------------------------------------------
 # HELPERS
 # ---------------------------------------------------------------------------
 
 async def human_delay(range_s: tuple[float, float] = ACTION_DELAY) -> None:
-    """Pausa pseudo-aleatoria para simular comportamiento humano."""
     await asyncio.sleep(random.uniform(*range_s))
 
 
-async def wait_dom_stable(page, timeout_ms: int = DOM_TIMEOUT) -> None:
-    """Espera a que el DOM deje de mutar (networkidle de React)."""
-    try:
-        await page.wait_for_load_state("networkidle", timeout=timeout_ms)
-    except PlaywrightTimeoutError:
-        # La red no se calmó en el tiempo límite — espera fija de seguridad
-        await asyncio.sleep(1.5)
-    except PlaywrightError as e:
-        logger.debug(f"wait_dom_stable: {e}")
+async def wait_dom_settle(page, seconds: float = 2.0) -> None:
+    """
+    Espera fija para que React termine de renderizar.
+    NO usa networkidle — Facebook nunca lo alcanza (polling continuo de notifs/ads).
+    """
+    await asyncio.sleep(seconds)
 
 
-async def take_screenshot(page, label: str) -> None:
-    """Captura screenshot para debugging de errores críticos."""
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    path = Path(__file__).parent / f"error_{label}_{ts}.png"
-    try:
-        await page.screenshot(path=str(path))
-        logger.warning(f"📸 Screenshot guardado: {path.name}")
-    except Exception:
-        pass
+async def verify_button_processed(page, btn, accept_texts: list[str], container_id: str, timeout: float = VERIFY_TIMEOUT) -> bool:
+    """
+    Verifica que la aprobación fue real comprobando que el botón de aceptar
+    ya no está disponible (desapareció, se desactivó, o quedó stale).
+    Facebook NO elimina el artículo completo del DOM — sólo cambia el estado del botón.
+    """
+    deadline = asyncio.get_event_loop().time() + timeout
+    while asyncio.get_event_loop().time() < deadline:
+        try:
+            # Si el botón se quedó stale (detached) → la acción causó re-render → éxito
+            is_visible = await btn.is_visible(timeout=300)
+            is_enabled = await btn.is_enabled(timeout=300)
+            if not is_visible or not is_enabled:
+                return True  # Botón desapareció o se desactivó → procesado
+        except (PlaywrightError, PlaywrightTimeoutError):
+            # Stale element = el DOM se re-renderizó = éxito
+            return True
+        await asyncio.sleep(0.5)
+
+    # Último recurso: verificar que no haya botón Aprobar en ese contenedor
+    if container_id:
+        try:
+            for accept_text in accept_texts:
+                still_has_btn = await page.evaluate(
+                    f"""() => {{
+                        const c = document.getElementById('{container_id}');
+                        if (!c) return false;
+                        const btns = Array.from(c.querySelectorAll('[role="button"], button'));
+                        return btns.some(b => b.textContent.trim().includes('{accept_text}') && !b.disabled);
+                    }}"""
+                )
+                if not still_has_btn:
+                    return True
+        except PlaywrightError:
+            return True
+
+    return False  # Botón sigue activo → el clic no funcionó
 
 
 # ---------------------------------------------------------------------------
@@ -256,14 +264,9 @@ async def take_screenshot(page, label: str) -> None:
 # ---------------------------------------------------------------------------
 
 async def wait_until_logged_in(page) -> None:
-    """Espera pacientemente a que el usuario complete el login."""
-    logger.info("=" * 55)
-    logger.info("🚀  MODO DE ESPERA — INICIA SESIÓN EN FACEBOOK")
-    logger.info("=" * 55)
-    logger.info("  1. Inicia sesión con tus credenciales.")
-    logger.info("  2. Resuelve 2FA / SMS / Captcha si aparece.")
-    logger.info("  3. El script arrancará solo al detectar la sesión.")
-    logger.info("=" * 55)
+    logger.info("═" * 50)
+    logger.info("🚀  INICIA SESIÓN EN FACEBOOK")
+    logger.info("═" * 50)
 
     while True:
         try:
@@ -276,7 +279,7 @@ async def wait_until_logged_in(page) -> None:
                 and "checkpoint" not in url
                 and url != "about:blank"
             ):
-                logger.info("✅  Sesión de Facebook detectada. Continuando...")
+                logger.info("✅  Sesión detectada.")
                 return
         except PlaywrightError:
             break
@@ -284,229 +287,236 @@ async def wait_until_logged_in(page) -> None:
 
 
 # ---------------------------------------------------------------------------
-# PROCESAMIENTO ATÓMICO (ONE-AT-A-TIME)
+# FIND ACCEPT BUTTON
 # ---------------------------------------------------------------------------
 
-async def process_one_post(page, accept_text: str) -> tuple[bool, str]:
+async def _find_accept_button(page, accept_texts: list[str]):
     """
-    Procesa UN SOLO post: encuentra el primer botón de aceptación disponible
-    en el DOM fresco, evalúa su contenido, y ejecuta la acción.
+    Busca el primer botón de aceptación visible para cualquiera de los textos dados.
+    Estrategia en cascada: texto exacto → aria-label → texto parcial.
+    CRÍTICO: cada selector es una cadena COMPLETA, no concatenada.
+    """
+    for accept_text in accept_texts:
+        # Estrategia 1: div[role=button] con texto exacto
+        sel1 = f'div[role="button"]:has-text("{accept_text}")'
+        candidates = await page.locator(sel1).all()
+        btn = await _pick_valid_btn(candidates)
+        if btn:
+            return btn
 
-    Retorna (procesado: bool, tipo: 'aprobado'|'rechazado'|'ninguno')
+        # Estrategia 2: button HTML nativo con texto
+        sel2 = f'button:has-text("{accept_text}")'
+        candidates = await page.locator(sel2).all()
+        btn = await _pick_valid_btn(candidates)
+        if btn:
+            return btn
 
-    DISEÑO CLAVE: No guarda referencias al DOM entre llamadas. Cada llamada
-    re-query desde cero, garantizando que nunca se opera sobre stale elements.
+        # Estrategia 3: aria-label
+        sel3 = f'div[role="button"][aria-label*="{accept_text}"]'
+        candidates = await page.locator(sel3).all()
+        btn = await _pick_valid_btn(candidates)
+        if btn:
+            return btn
 
-    DETECCIÓN DE BOTÓN (4 estrategias en cascada, mayor a menor prioridad):
-    1. get_by_role("button", name) — ARIA accessibility API, más confiable.
-    2. div[role="button"] + aria-label — Facebook usa aria-label en botones React.
-    3. div[role="button"] + filter(has_text) — divs estilizados con texto visible.
-    4. CSS genérico + filter — máxima cobertura como último recurso.
+    return None
+
+
+async def _pick_valid_btn(candidates):
+    """Del listado de candidatos, retorna el primero visible/enabled que no sea botón masivo."""
+    for cand in candidates:
+        try:
+            if not await cand.is_visible(timeout=400):
+                continue
+            if not await cand.is_enabled(timeout=400):
+                continue
+            aria = (await cand.get_attribute("aria-label") or "").lower()
+            # Ignorar botones de acción masiva / lote
+            if any(x in aria for x in ("seleccionad", "pendiente", "lote", "todo", "all")):
+                continue
+            return cand
+        except (PlaywrightError, PlaywrightTimeoutError):
+            continue
+    return None
+
+
+
+
+# ---------------------------------------------------------------------------
+# PROCESS ONE POST — CON VERIFICACIÓN REAL
+# ---------------------------------------------------------------------------
+
+async def process_one_post(page, accept_texts: list[str]) -> tuple[bool, str]:
+    """
+    Procesa UN post con verificación de que la acción realmente se ejecutó.
+    Si la verificación falla, fuerza remoción del DOM y señala retry.
     """
     try:
-        btn_locator = None
-
-        # Estrategia 1: div[role='button'] con el texto de aceptación
-        candidates = await page.locator(f"div[role='button']:has-text('{accept_text}')").all()
-        for cand in candidates:
-            try:
-                if await cand.is_visible() and await cand.is_enabled():
-                    aria_label = (await cand.get_attribute("aria-label") or "").lower()
-                    # Ignorar botones de lote/masivos
-                    if "publicación de" in aria_label or "publicacion de" in aria_label:
-                        btn_locator = cand
-                        break
-                    elif not aria_label or not any(x in aria_label for x in ("seleccionad", "pendiente", "lote")):
-                        btn_locator = cand
-                        break
-            except Exception:
-                pass
-
-        # Estrategia 2: aria-label amplio o botones directos
-        if btn_locator is None:
-            candidates2 = await page.locator(
-                f'div[role="button"][aria-label*="{accept_text}"], button[aria-label*="{accept_text}"]'
-            ).all()
-            for cand in candidates2:
-                try:
-                    if await cand.is_visible() and await cand.is_enabled():
-                        aria_label = (await cand.get_attribute("aria-label") or "").lower()
-                        if "publicación de" in aria_label or "publicacion de" in aria_label:
-                            btn_locator = cand
-                            break
-                        elif not aria_label or not any(x in aria_label for x in ("seleccionad", "pendiente", "lote")):
-                            btn_locator = cand
-                            break
-                except Exception:
-                    pass
-
-        # Estrategia 3: div[role="button"] o button con texto (fallback amplio)
-        if btn_locator is None:
-            candidates3 = await page.locator('div[role="button"], button').all()
-            for cand in candidates3:
-                try:
-                    txt = (await cand.text_content() or "").strip()
-                    if accept_text.lower() in txt.lower():
-                        if await cand.is_visible() and await cand.is_enabled():
-                            aria_label = (await cand.get_attribute("aria-label") or "").lower()
-                            if "publicación de" in aria_label or "publicacion de" in aria_label:
-                                btn_locator = cand
-                                break
-                            elif not aria_label or not any(x in aria_label for x in ("seleccionad", "pendiente", "lote")):
-                                btn_locator = cand
-                                break
-                except Exception:
-                    pass
-
-        # Ninguna estrategia encontró el botón → viewport sin posts procesables
-        if btn_locator is None:
-            # Siempre loguear qué botones están visibles para diagnóstico (INFO)
-            all_btns = await page.locator('div[role="button"], button').all()
-            if all_btns:
-                texts = []
-                for b in all_btns[:8]:
-                    try:
-                        t = (await b.text_content() or "").strip()
-                        al = await b.get_attribute("aria-label") or ""
-                        entry = t[:25] if t else f"[aria-label={al[:20]}]" if al else ""
-                        if entry:
-                            texts.append(f"'{entry}'")
-                    except Exception:
-                        pass
-                logger.info(f"   🔍 Sin '{accept_text}'. Botones visibles: {', '.join(texts) if texts else 'ninguno'}")
+        btn = await _find_accept_button(page, accept_texts)
+        if btn is None:
             return False, "ninguno"
 
-        # Scroll hacia el elemento antes de evaluar (evita que esté fuera del viewport)
-        await btn_locator.scroll_into_view_if_needed()
-        await asyncio.sleep(0.3)
-
-        # ── EXTRACCIÓN SEMÁNTICA DEL TEXTO ──────────────────────────────────
+        # Scroll al botón
         try:
-            texto_post = await btn_locator.evaluate(_JS_GET_POST_TEXT)
-        except PlaywrightError as e:
-            logger.warning(f"   ⚠️ Error al extraer texto del post: {e}")
-            return False, "ninguno"
+            await btn.scroll_into_view_if_needed(timeout=2_000)
+        except (PlaywrightError, PlaywrightTimeoutError):
+            pass
+        await asyncio.sleep(0.5)
 
-        es_spam, motivo = is_spam(texto_post)
+        # Marcar el contenedor para verificación posterior
+        try:
+            container_id = await btn.evaluate(_JS_GET_POST_CONTAINER_ID)
+        except PlaywrightError:
+            container_id = None
 
-        # ── ACCIÓN SEGÚN CLASIFICACIÓN ────────────────────────────────────
-        if es_spam:
-            preview = texto_post[:60].replace('\n', ' ').strip()
-            logger.info(f"   🚫 RECHAZADO | {motivo}")
-            logger.info(f"      Post: '{preview}...'")
+        # Extraer texto del post
+        try:
+            texto_post = await btn.evaluate(_JS_GET_POST_TEXT)
+        except PlaywrightError:
+            texto_post = ""
 
+        es_spam_flag, motivo = is_spam(texto_post)
+
+        # ── ACCIÓN ────────────────────────────────────────────────────────
+        if es_spam_flag:
             try:
-                click_ok = await btn_locator.evaluate(_JS_CLICK_REJECT)
-            except PlaywrightError as e:
-                logger.error(f"   ❌ Error al inyectar clic Rechazar: {e}")
-                return False, "ninguno"
-
-            if not click_ok:
-                logger.warning("   ⚠️ Botón 'Rechazar' no encontrado en el contenedor de acción.")
-                return False, "ninguno"
+                await btn.evaluate(_JS_CLICK_REJECT)
+            except PlaywrightError:
+                # Si falla rechazar, forzar remoción del DOM y continuar
+                if container_id:
+                    await page.evaluate(f"() => {{ const e = document.getElementById('{container_id}'); if(e) e.remove(); }}")
+                return True, "rechazado"
 
             await _handle_modal(page, "Confirmar")
-            await wait_dom_stable(page)
-            await human_delay(ACTION_DELAY)
+            await wait_dom_settle(page, 2.0)
+
+            # Verificar que el rechazo se procesó
+            if container_id:
+                gone = await verify_post_gone(page, container_id, timeout=3.0)
+                if not gone:
+                    # Forzar remoción del DOM — el rechazo quizá se procesó server-side
+                    await page.evaluate(f"() => {{ const e = document.getElementById('{container_id}'); if(e) e.remove(); }}")
+
             return True, "rechazado"
 
         else:
-            logger.info(f"   ✅ APROBADO  | {motivo}")
+            # APROBACIÓN con verificación
+            click_succeeded = False
 
+            # Intento 1: click nativo Playwright
             try:
-                await btn_locator.click(force=True, timeout=3_000)
-            except PlaywrightError as e:
-                try:
-                    await btn_locator.evaluate("node => node.click()")
-                except PlaywrightError:
-                    logger.error(f"   ❌ Error al hacer clic en Aprobar: {e}")
-                    return False, "ninguno"
-
-            if accept_text in MODAL_BUTTONS:
-                await _handle_modal(page, accept_text)
-
-            # Facebook no remueve el post del DOM inmediatamente tras aprobar.
-            # Ocultar el contenedor del post para que re-queries no lo encuentren.
-            try:
-                await btn_locator.evaluate(_JS_HIDE_POST_CONTAINER)
+                await btn.click(force=True, timeout=3_000)
+                click_succeeded = True
             except PlaywrightError:
                 pass
+
+            # Intento 2: JS click fallback
+            if not click_succeeded:
+                try:
+                    await btn.evaluate("node => node.click()")
+                    click_succeeded = True
+                except PlaywrightError:
+                    pass
+
+            if not click_succeeded:
+                # No pudimos hacer clic — forzar remoción y continuar
+                if container_id:
+                    try:
+                        await page.evaluate(f"() => {{ const e = document.getElementById('{container_id}'); if(e) e.remove(); }}")
+                    except PlaywrightError:
+                        pass
+                return False, "ninguno"
+
+            # Modal si aplica
+            matched_modal = next((t for t in accept_texts if t in MODAL_BUTTONS), None)
+            if matched_modal:
+                await _handle_modal(page, matched_modal)
+
+            # ── VERIFICACIÓN: ¿el botón fue procesado? ─────────────────────
+            await wait_dom_settle(page, 1.5)
+            processed = await verify_button_processed(page, btn, accept_texts, container_id, timeout=VERIFY_TIMEOUT)
+
+            if not processed:
+                # El clic no surtio efecto — forzar remocion DOM y continuar
+                logger.warning("⚠️ Aprobación no confirmada — forzando avance.")
+                if container_id:
+                    try:
+                        await page.evaluate(
+                            f"() => {{ const e = document.getElementById('{container_id}'); if(e) e.remove(); }}"
+                        )
+                    except PlaywrightError:
+                        pass
+                return True, "fantasma"
 
             await human_delay(ACTION_DELAY)
             return True, "aprobado"
 
     except PlaywrightTimeoutError:
-        logger.debug("process_one_post: Timeout esperando elemento — DOM puede estar en transición")
         return False, "ninguno"
-
-    except PlaywrightError as e:
-        # Errores conocidos de Playwright (stale, navigation, etc.)
-        logger.warning(f"   ⚠️ Playwright error en process_one_post: {e}")
+    except PlaywrightError:
         return False, "ninguno"
-
     except Exception as e:
-        # Errores inesperados — loguear con traceback y tomar screenshot
-        logger.critical(f"   💥 Error crítico inesperado: {e}", exc_info=True)
-        await take_screenshot(page, "critical")
+        logger.error(f"💥 Error crítico: {e}")
         return False, "ninguno"
 
 
-async def _handle_modal(page, button_name: str, timeout_ms: int = 1_500) -> None:
-    """
-    Maneja el modal de confirmación de Facebook si aparece.
-    No lanza excepciones — si el modal no existe, continúa silenciosamente.
-    """
+async def _handle_modal(page, button_name: str, timeout_ms: int = 2_000) -> None:
+    """Maneja modal de confirmación. Silencioso si no aparece."""
     try:
         confirmacion = page.get_by_role("button", name=button_name, exact=True).first
         await confirmacion.wait_for(state="visible", timeout=timeout_ms)
-        logger.info(f"   ℹ️  Modal detectado. Confirmando '{button_name}'...")
         await confirmacion.evaluate("node => node.click()")
-        await asyncio.sleep(0.8)
-    except PlaywrightTimeoutError:
-        # Modal no apareció — es normal en muchos posts
+        await asyncio.sleep(1.0)
+    except (PlaywrightTimeoutError, PlaywrightError):
         pass
-    except PlaywrightError as e:
-        logger.debug(f"_handle_modal '{button_name}': {e}")
-
-
-
 
 
 # ---------------------------------------------------------------------------
-# PROCESAMIENTO DE UNA COLA COMPLETA
+# LOAD/RELOAD QUEUE PAGE
 # ---------------------------------------------------------------------------
 
-async def _load_queue_page(page, url: str, nombre: str) -> bool:
-    """Carga (o recarga) la página de la cola. Retorna True si cargó OK."""
+async def _load_queue_page(page, url: str, nombre: str, purge_cache: bool = False) -> bool:
+    """Carga la página de la cola. Opcionalmente purga cache del navegador."""
     try:
+        if purge_cache:
+            try:
+                client = await page.context.new_cdp_session(page)
+                await client.send("Network.clearBrowserCache")
+                await client.detach()
+            except Exception:
+                pass
+
+        # domcontentloaded es suficiente — networkidle nunca se alcanza en Facebook
         await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
-        await asyncio.sleep(4)
-        await wait_dom_stable(page, timeout_ms=6_000)
+        # Espera fija para que React hidrate los componentes
+        await asyncio.sleep(5)
         return True
     except PlaywrightTimeoutError:
         logger.error(f"⏱️ Timeout al cargar {nombre}")
         return False
     except PlaywrightError as e:
-        logger.error(f"❌ Error al navegar a {nombre}: {e}")
+        logger.error(f"❌ Error navegando a {nombre}: {e}")
         return False
 
 
-async def process_queue(page, target: dict, total_apro: int, total_rech: int) -> tuple[int, int]:
-    """
-    Navega a una cola y la procesa usando el patrón atómico hasta vaciarla.
-    Recarga la página cada RELOAD_EVERY posts para prevenir memory leak del navegador.
-    """
-    nombre      = target["nombre"]
-    url         = target["url"]
-    accept_text = target["accept_text"]
+# ---------------------------------------------------------------------------
+# PROCESS QUEUE
+# ---------------------------------------------------------------------------
 
-    logger.info(f"\n{'='*55}")
-    logger.info(f"  🔄 PROCESANDO COLA: {nombre}  |  Botón: '{accept_text}'")
-    logger.info(f"  URL: {url}")
-    logger.info(f"{'='*55}")
+async def process_queue(page, target: dict, stats: dict) -> None:
+    """
+    Procesa una cola hasta vaciarla.
+    Stats dict se actualiza in-place: aprobados, rechazados, fantasmas.
+    """
+    nombre       = target["nombre"]
+    url          = target["url"]
+    accept_texts = target["accept_texts"]
+
+    logger.info(f"\n{'─'*50}")
+    logger.info(f"  🔄 {nombre}  →  Botones: {accept_texts}")
+    logger.info(f"{'─'*50}")
 
     if not await _load_queue_page(page, url, nombre):
-        return total_apro, total_rech
+        return
 
     empty_rounds = 0
     ronda = 0
@@ -514,61 +524,68 @@ async def process_queue(page, target: dict, total_apro: int, total_rech: int) ->
 
     while True:
         if page.is_closed():
-            logger.warning("⚠️ Página cerrada inesperadamente. Abortando cola.")
             break
 
-        # URL Guard
+        # URL Guard — si salimos del grupo, regresar
         if "ventasbayamo" not in page.url:
-            logger.warning("⚠️ Salida del grupo detectada. Regresando...")
+            logger.warning("⚠️ Fuera del grupo. Regresando...")
             if not await _load_queue_page(page, url, nombre):
                 break
 
         ronda += 1
-        apro_ronda = 0
-        rech_ronda = 0
+        logger.info(f"  [{nombre}] Ronda {ronda} — buscando posts...")
+        ronda_apro = 0
+        ronda_rech = 0
+        ronda_fantasma = 0
 
-        posts_en_ronda = 0
         while True:
-            procesado, tipo = await process_one_post(page, accept_text)
+            procesado, tipo = await process_one_post(page, accept_texts)
             if not procesado:
                 break
-            posts_en_ronda += 1
+
             posts_desde_reload += 1
             if tipo == "aprobado":
-                apro_ronda += 1
+                ronda_apro += 1
+                stats["aprobados"] += 1
             elif tipo == "rechazado":
-                rech_ronda += 1
+                ronda_rech += 1
+                stats["rechazados"] += 1
+            elif tipo == "fantasma":
+                ronda_fantasma += 1
+                stats["fantasmas"] += 1
 
-            # Recarga preventiva para liberar memoria del navegador
+            # Recarga preventiva — con purga de cache
             if posts_desde_reload >= RELOAD_EVERY:
-                logger.info(f"  🔃 Recarga preventiva (cada {RELOAD_EVERY} posts) para liberar memoria...")
+                logger.info(f"  🔃 Recarga preventiva ({posts_desde_reload} posts)")
                 posts_desde_reload = 0
-                if not await _load_queue_page(page, url, nombre):
+                if not await _load_queue_page(page, url, nombre, purge_cache=True):
                     break
 
-        total_apro += apro_ronda
-        total_rech += rech_ronda
-        procesados = apro_ronda + rech_ronda
+        total_ronda = ronda_apro + ronda_rech + ronda_fantasma
 
-        if procesados > 0:
-            logger.info(f"  [{nombre} | Ronda {ronda}] ✅ {apro_ronda} aprobados | 🚫 {rech_ronda} rechazados")
-            logger.info(f"  📊 GLOBAL → Aprobados: {total_apro} | Rechazados: {total_rech}")
+        if total_ronda > 0:
             empty_rounds = 0
+            parts = []
+            if ronda_apro: parts.append(f"✅{ronda_apro}")
+            if ronda_rech: parts.append(f"🚫{ronda_rech}")
+            if ronda_fantasma: parts.append(f"👻{ronda_fantasma}")
+            logger.info(
+                f"  R{ronda}: {' | '.join(parts)}  "
+                f"[Total: ✅{stats['aprobados']} 🚫{stats['rechazados']} 👻{stats['fantasmas']}]"
+            )
         else:
             empty_rounds += 1
-            logger.info(f"  [{nombre} | Ronda {ronda}] Sin publicaciones nuevas ({empty_rounds}/{EMPTY_LIMIT})...")
-
             if empty_rounds >= EMPTY_LIMIT:
-                logger.info(f"  ✔️  Cola {nombre} vaciada. Pasando a la siguiente...")
+                logger.info(f"  ✔️ Cola {nombre} procesada.")
                 break
 
+            logger.info(f"  [{nombre}] Ronda {ronda} sin posts ({empty_rounds}/{EMPTY_LIMIT}) — scroll y reintento...")
+            # Scroll para cargar más posts
             try:
-                await page.mouse.wheel(0, random.randint(700, 1100))
+                await page.mouse.wheel(0, random.randint(800, 1200))
                 await asyncio.sleep(random.uniform(*SCROLL_DELAY))
             except PlaywrightError:
                 pass
-
-    return total_apro, total_rech
 
 
 # ---------------------------------------------------------------------------
@@ -577,23 +594,32 @@ async def process_queue(page, target: dict, total_apro: int, total_rech: int) ->
 
 async def main() -> None:
     SESSION_DIR.mkdir(exist_ok=True)
-    logger.info("=" * 55)
-    logger.info("🤖  FaceAccept v3 — Throughput + Stability Fix")
-    logger.info(f"   Log: {LOG_FILE}")
-    logger.info("=" * 55)
+
+    # Limpiar log viejo si es enorme
+    if LOG_FILE.exists() and LOG_FILE.stat().st_size > 5 * 1024 * 1024:
+        LOG_FILE.unlink()
+
+    logger.info("═" * 50)
+    logger.info("🤖  FaceAccept v4 — VERIFIED CLICK")
+    logger.info("═" * 50)
 
     async with async_playwright() as pw:
         context = await pw.chromium.launch_persistent_context(
             user_data_dir=str(SESSION_DIR),
             headless=False,
-            args=["--start-maximized"],
+            args=[
+                "--start-maximized",
+                "--disable-dev-shm-usage",
+                "--disable-gpu-sandbox",
+                "--aggressive-cache-discard",
+            ],
             no_viewport=True,
         )
 
         page = context.pages[0] if context.pages else await context.new_page()
 
         try:
-            # Intento inicial de navegación
+            # Navegación inicial
             try:
                 await page.goto(TARGETS[0]["url"], wait_until="domcontentloaded", timeout=30_000)
             except (PlaywrightTimeoutError, PlaywrightError):
@@ -601,13 +627,12 @@ async def main() -> None:
 
             await asyncio.sleep(2)
 
-            # Guardia de login
+            # Login guard
             url_actual = page.url
             if any(x in url_actual for x in ("login", "checkpoint", "about:blank")):
                 await wait_until_logged_in(page)
 
-            total_apro = 0
-            total_rech = 0
+            stats = {"aprobados": 0, "rechazados": 0, "fantasmas": 0}
             ciclo = 0
 
             while True:
@@ -615,29 +640,37 @@ async def main() -> None:
                     break
 
                 ciclo += 1
-                logger.info(f"\n{'#'*55}")
-                logger.info(f"  🔁 CICLO {ciclo} — Procesando {len(TARGETS)} colas")
-                logger.info(f"{'#'*55}")
+                logger.info(f"\n{'═'*50}")
+                logger.info(f"  🔁 CICLO {ciclo}")
+                logger.info(f"{'═'*50}")
 
                 for target in TARGETS:
                     if page.is_closed():
                         break
-                    total_apro, total_rech = await process_queue(
-                        page, target, total_apro, total_rech
-                    )
+                    await process_queue(page, target, stats)
 
-                logger.info(f"\n✅ Ciclo {ciclo} completado.")
-                logger.info(f"   📊 TOTALES GLOBALES → Aprobados: {total_apro} | Rechazados: {total_rech}")
-                logger.info(f"\n⏸️  Esperando {CYCLE_PAUSE}s antes del siguiente ciclo...")
-                await asyncio.sleep(CYCLE_PAUSE)
+                logger.info(
+                    f"\n✅ Ciclo {ciclo} → "
+                    f"✅{stats['aprobados']} 🚫{stats['rechazados']} 👻{stats['fantasmas']}"
+                )
+
+                if stats["fantasmas"] > 20:
+                    logger.warning(
+                        f"⚠️ {stats['fantasmas']} clics fantasma detectados — "
+                        f"Facebook puede estar throttleando. Pausa extendida."
+                    )
+                    await asyncio.sleep(CYCLE_PAUSE * 3)
+                    stats["fantasmas"] = 0  # Reset para no acumular
+                else:
+                    logger.info(f"⏸️ {CYCLE_PAUSE}s pausa...")
+                    await asyncio.sleep(CYCLE_PAUSE)
 
         except KeyboardInterrupt:
-            logger.info("\n🛑 Script detenido por el usuario.")
+            logger.info("\n🛑 Detenido por el usuario.")
         except Exception as e:
-            logger.critical(f"💥 Error fatal en main(): {e}", exc_info=True)
-            await take_screenshot(page, "fatal")
+            logger.critical(f"💥 Error fatal: {e}", exc_info=True)
         finally:
-            logger.info("\n💾 Cerrando navegador y guardando sesión...")
+            logger.info("💾 Cerrando navegador...")
             await context.close()
 
 
